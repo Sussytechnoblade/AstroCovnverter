@@ -1,0 +1,154 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>AstroClient Mod Converter</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/milligram/1.4.1/milligram.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+</head>
+<body>
+<div class="container">
+  <h2>AstroClient Mod Converter</h2>
+  <p>Drop a Fabric/Forge JAR here (or click) to convert it into an AstroClient-compatible ZIP (.amt + .ams + assets).</p>
+
+  <input id="fileInput" type="file" accept=".jar" />
+  <div id="dropZone" style="border:2px dashed #888;padding:20px;margin-top:10px;">Drop JAR here</div>
+  <div id="warnings" style="margin-top:12px;"></div>
+  <div id="logs" style="white-space:pre-wrap;margin-top:12px;color:#333"></div>
+</div>
+
+<script>
+const input = document.getElementById('fileInput');
+const drop = document.getElementById('dropZone');
+const logs = document.getElementById('logs');
+
+function log(msg){ logs.textContent += msg + '\n'; }
+
+function readAsArrayBuffer(file){ return new Promise((res,rej)=>{ const r=new FileReader(); r.onload=()=>res(r.result); r.onerror=rej; r.readAsArrayBuffer(file); }); }
+
+async function convert(file){
+  logs.textContent = '';
+  log('Reading '+file.name);
+  const ab = await readAsArrayBuffer(file);
+  const zip = await JSZip.loadAsync(ab);
+
+  // heuristics for metadata
+  let name = file.name.replace(/\.jar$/i,'');
+  let version = '1.0';
+  let author = 'unknown';
+  let modid = name.toLowerCase().replace(/[^a-z0-9_-]/g,'');
+  let description = 'Converted mod';
+  let needsEaglerAPI = false;
+  let needsDeps = [];
+  const mediaExts = ['.mp3', '.mp4', '.png'];
+  let mediaFiles = [];
+
+  // try fabric.mod.json
+  if(zip.file('fabric.mod.json')){
+    const txt = await zip.file('fabric.mod.json').async('string');
+    try{ const j = JSON.parse(txt); if(j.id) modid = j.id; if(j.version) version=j.version; if(j.name) name=(typeof j.name === 'string'? j.name : (j.name.en||j.name)); if(j.description) description=j.description; if(j.authors) author = Array.isArray(j.authors)? j.authors[0]: j.authors; if(j.dependencies) needsDeps = Object.keys(j.dependencies); }
+    catch(e){}
+  }
+  // try mcmod.info
+  if(zip.file('mcmod.info')){
+    try{ const txt = await zip.file('mcmod.info').async('string'); const j = JSON.parse(txt); if(Array.isArray(j) && j[0]){ if(j[0].modid) modid=j[0].modid; if(j[0].name) name=j[0].name; if(j[0].version) version=j[0].version; if(j[0].author) author=j[0].author; }}catch(e){}
+  }
+
+  // detect fabric api usage by searching for common package names
+  for(const p of Object.keys(zip.files)){
+    if(p.startsWith('net/fabricmc') || p.includes('/fabric/')) needsEaglerAPI = true;
+  }
+
+  log('Detected mod id: '+modid+' name: '+name+' version: '+version);
+
+  // Inline warnings panel
+  const warningsEl = document.getElementById('warnings');
+  warningsEl.innerHTML = '';
+  if (needsEaglerAPI) {
+    const box = document.createElement('div');
+    box.style.background = '#fff4e5';
+    box.style.border = '1px solid #ffc107';
+    box.style.padding = '8px';
+    box.style.marginBottom = '6px';
+    box.innerHTML = '<strong>Fabric API detected</strong>: This mod appears to use Fabric APIs and may require the <em>EaglerAPI</em> shim to run.';
+    warningsEl.appendChild(box);
+    log('Warning: This mod appears to use Fabric; it may require EaglerAPI shim.');
+  }
+  if (needsDeps && needsDeps.length) {
+    const box2 = document.createElement('div');
+    box2.style.background = '#fff0f0';
+    box2.style.border = '1px solid #e65f5f';
+    box2.style.padding = '8px';
+    box2.style.marginBottom = '6px';
+    box2.innerHTML = '<strong>Declared dependencies</strong>: '+needsDeps.join(', ')+'. This mod may require these mods to function correctly.';
+    warningsEl.appendChild(box2);
+    log('Dependencies listed: '+needsDeps.join(', '));
+  }
+  if (!needsEaglerAPI && (!needsDeps || !needsDeps.length)) {
+    const ok = document.createElement('div');
+    ok.style.background = '#f0fff4';
+    ok.style.border = '1px solid #3bbf6e';
+    ok.style.padding = '8px';
+    ok.style.marginBottom = '6px';
+    ok.innerHTML = '<strong>No obvious external dependencies detected</strong> — assets and the original JAR will be bundled into the output.';
+    warningsEl.appendChild(ok);
+    log('No obvious external dependencies detected.');
+  }
+
+  // create output zip
+  const out = new JSZip();
+
+  // create .amt
+  const amt = `name=${name}\nversion=${version}\nauthor=${author}\nmodid=${modid}\ndescription=${description}\nmainClass=\n`;
+  out.file('example.amt', amt);
+
+  // Preserve directory structure: copy all non-class entries (assets/models/sounds/textures, resources, etc.)
+  for (const p of Object.keys(zip.files)) {
+    // skip META-INF signatures and compiled classes
+    if (p.startsWith('META-INF/')) continue;
+    if (p.endsWith('.class')) continue;
+
+    const f = zip.file(p);
+    if (f) {
+      const data = await f.async('arraybuffer');
+      out.file(p, data);
+
+      // detect media files and record them for the UI
+      const lower = p.toLowerCase();
+      for (const ext of mediaExts) {
+        if (lower.endsWith(ext)) {
+          mediaFiles.push(p);
+          break;
+        }
+      }
+    }
+  }
+
+  // include the original JAR as logic.ams so loader has the full binary
+  out.file('logic.ams', ab);
+
+  // list detected media files in the logs
+  if (mediaFiles.length) {
+    log('Included media files:');
+    for (const m of mediaFiles) log('  - ' + m);
+  }
+
+  // finalize
+  const content = await out.generateAsync({type:'blob'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(content);
+  a.download = modid + '.zip';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  log('Conversion finished — downloaded '+modid+'.zip');
+}
+
+input.addEventListener('change', ()=>{ if(input.files.length) convert(input.files[0]); });
+['dragenter','dragover'].forEach(ev=>drop.addEventListener(ev,e=>{ e.preventDefault(); drop.style.borderColor='#66a'; }));
+['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{ e.preventDefault(); drop.style.borderColor='#888'; }));
+drop.addEventListener('drop', e=>{ if(e.dataTransfer.files.length) convert(e.dataTransfer.files[0]); });
+</script>
+</body>
+</html>
